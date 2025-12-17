@@ -1116,6 +1116,9 @@ class OptimizedChinaDataProvider:
                                 realtime_tag = " (实时)" if is_realtime else ""
                                 metrics["pb"] = f"{pb_value:.2f}倍{realtime_tag}"
                                 logger.info(f"✅ [PB计算-第1层成功] PB={pb_value:.2f}倍 | 来源={realtime_metrics.get('source')} | 实时={is_realtime}")
+                            elif pb_value is not None:
+                                # PB值存在但<=0，记录日志但不使用
+                                logger.warning(f"⚠️ [PB计算-第1层] PB值无效: {pb_value}，将尝试降级计算")
                         else:
                             # 🔥 检查是否因为亏损导致返回 None
                             # 从 stock_basic_info 获取 pe_ttm 判断是否亏损
@@ -1248,46 +1251,81 @@ class OptimizedChinaDataProvider:
                         metrics["pe_ttm"] = "N/A"
                         logger.warning(f"⚠️ [PE_TTM计算-全部失败] 无可用PE_TTM数据")
 
-            if pb_value is None:
-                total_equity = latest_indicators.get('total_hldr_eqy_exc_min_int')
-                if total_equity and total_equity > 0:
-                    try:
-                        # 使用市值/净资产计算PB
-                        money_cap = latest_indicators.get('money_cap')
-                        if money_cap and money_cap > 0:
-                            # 注意单位转换：money_cap 是万元，total_equity 是元
-                            # PB = 市值(万元) * 10000 / 净资产(元)
-                            pb_calculated = (money_cap * 10000) / total_equity
-                            metrics["pb"] = f"{pb_calculated:.2f}倍"
-                            logger.info(f"✅ [PB计算-第2层成功] PB={pb_calculated:.2f}倍")
-                            logger.info(f"   └─ 计算公式: 市值{money_cap}万元 * 10000 / 净资产{total_equity}元 = {metrics['pb']}")
-                        else:
-                            # 第三层降级：直接使用 latest_indicators 中的 pb 字段
-                            pb_static = latest_indicators.get('pb') or latest_indicators.get('pb_mrq')
-                            if pb_static is not None and str(pb_static) != 'nan' and pb_static != '--':
-                                try:
-                                    metrics["pb"] = f"{float(pb_static):.2f}倍"
-                                    logger.info(f"✅ [PB计算-第3层成功] 使用静态PB: {metrics['pb']}")
-                                    logger.info(f"   └─ 数据来源: stock_basic_info.pb")
-                                except (ValueError, TypeError):
-                                    metrics["pb"] = "N/A"
-                            else:
-                                metrics["pb"] = "N/A"
-                    except (ValueError, TypeError, ZeroDivisionError) as e:
-                        logger.error(f"❌ [PB计算-第2层异常] 计算失败: {e}")
-                        metrics["pb"] = "N/A"
-                else:
-                    # 第三层降级：直接使用 latest_indicators 中的 pb 字段
-                    pb_static = latest_indicators.get('pb') or latest_indicators.get('pb_mrq')
-                    if pb_static is not None and str(pb_static) != 'nan' and pb_static != '--':
+            # 如果PB值未获取到或无效（None或<=0），尝试降级获取
+            if pb_value is None or (pb_value is not None and pb_value <= 0):
+                if pb_value is not None and pb_value <= 0:
+                    logger.warning(f"⚠️ [PB计算-降级] 实时PB值无效（{pb_value}），尝试降级获取")
+                
+                # 🔥 优先从 stock_basic_info 获取PB值（因为PB值通常存储在这里）
+                pb_static_from_basic = None
+                try:
+                    from tradingagents.config.database_manager import get_database_manager
+                    db_manager = get_database_manager()
+                    if db_manager.is_mongodb_available():
+                        client = db_manager.get_mongodb_client()
+                        db = client['tradingagents']
+                        stock_code = latest_indicators.get('code') or latest_indicators.get('symbol', '').replace('.SZ', '').replace('.SH', '')
+                        if stock_code:
+                            code6 = str(stock_code).zfill(6)
+                            basic_info = db.stock_basic_info.find_one({"code": code6})
+                            if basic_info:
+                                pb_static_from_basic = basic_info.get('pb') or basic_info.get('pb_mrq')
+                                if pb_static_from_basic is not None and str(pb_static_from_basic) != 'nan' and pb_static_from_basic != '--':
+                                    try:
+                                        pb_float = float(pb_static_from_basic)
+                                        if pb_float > 0:
+                                            metrics["pb"] = f"{pb_float:.2f}倍"
+                                            logger.info(f"✅ [PB计算-第2层成功] 从stock_basic_info获取PB: {metrics['pb']}")
+                                        else:
+                                            pb_static_from_basic = None  # 无效值，继续降级
+                                    except (ValueError, TypeError):
+                                        pb_static_from_basic = None  # 格式错误，继续降级
+                except Exception as e:
+                    logger.warning(f"⚠️ [PB计算-第2层] 从stock_basic_info获取PB失败: {e}")
+                
+                # 如果从stock_basic_info获取失败，尝试计算
+                if pb_static_from_basic is None and "pb" not in metrics:
+                    total_equity = latest_indicators.get('total_hldr_eqy_exc_min_int')
+                    if total_equity and total_equity > 0:
                         try:
-                            metrics["pb"] = f"{float(pb_static):.2f}倍"
-                            logger.info(f"✅ [PB计算-第3层成功] 使用静态PB: {metrics['pb']}")
-                            logger.info(f"   └─ 数据来源: stock_basic_info.pb")
-                        except (ValueError, TypeError):
+                            # 使用市值/净资产计算PB
+                            money_cap = latest_indicators.get('money_cap')
+                            if money_cap and money_cap > 0:
+                                # 注意单位转换：money_cap 是万元，total_equity 是元
+                                # PB = 市值(万元) * 10000 / 净资产(元)
+                                pb_calculated = (money_cap * 10000) / total_equity
+                                metrics["pb"] = f"{pb_calculated:.2f}倍"
+                                logger.info(f"✅ [PB计算-第3层成功] PB={pb_calculated:.2f}倍")
+                                logger.info(f"   └─ 计算公式: 市值{money_cap}万元 * 10000 / 净资产{total_equity}元 = {metrics['pb']}")
+                            else:
+                                # 第四层降级：从 latest_indicators 中获取 pb 字段
+                                pb_static = latest_indicators.get('pb') or latest_indicators.get('pb_mrq')
+                                if pb_static is not None and str(pb_static) != 'nan' and pb_static != '--':
+                                    try:
+                                        metrics["pb"] = f"{float(pb_static):.2f}倍"
+                                        logger.info(f"✅ [PB计算-第4层成功] 使用latest_indicators中的PB: {metrics['pb']}")
+                                    except (ValueError, TypeError):
+                                        metrics["pb"] = "N/A"
+                                else:
+                                    metrics["pb"] = "N/A"
+                        except (ValueError, TypeError, ZeroDivisionError) as e:
+                            logger.error(f"❌ [PB计算-第3层异常] 计算失败: {e}")
                             metrics["pb"] = "N/A"
                     else:
-                        metrics["pb"] = "N/A"
+                        # 第四层降级：从 latest_indicators 中获取 pb 字段
+                        pb_static = latest_indicators.get('pb') or latest_indicators.get('pb_mrq')
+                        if pb_static is not None and str(pb_static) != 'nan' and pb_static != '--':
+                            try:
+                                metrics["pb"] = f"{float(pb_static):.2f}倍"
+                                logger.info(f"✅ [PB计算-第4层成功] 使用latest_indicators中的PB: {metrics['pb']}")
+                            except (ValueError, TypeError):
+                                metrics["pb"] = "N/A"
+                        else:
+                            metrics["pb"] = "N/A"
+                
+                # 如果所有方法都失败，确保pb字段存在
+                if "pb" not in metrics:
+                    metrics["pb"] = "N/A"
 
             # 资产负债率
             debt_ratio = latest_indicators.get('debt_to_assets')

@@ -255,6 +255,8 @@ def calculate_realtime_pe_pb(
         pb = None
         total_equity_yi = None
 
+        logger.info(f"   🔍 pb_tushare值: {pb_tushare}")
+
         if financial_data:
             total_equity = financial_data.get("total_equity")  # 净资产（元）
             if total_equity and total_equity > 0:
@@ -263,12 +265,40 @@ def calculate_realtime_pe_pb(
                 logger.info(f"   ✓ 动态PB计算: {realtime_mv_yi:.2f}亿元 / {total_equity_yi:.2f}亿元 = {pb:.2f}倍")
             else:
                 logger.warning(f"   ⚠️ PB计算失败: 净资产无效 ({total_equity})")
+                # 🔥 使用 Tushare 的 PB 作为降级
+                if pb_tushare:
+                    pb = pb_tushare
+                    logger.info(f"   ✓ 使用 Tushare PB作为降级: {pb}倍")
+                else:
+                    # 🔥 如果pb_tushare也是None，尝试从stock_basic_info重新获取
+                    logger.warning(f"   ⚠️ pb_tushare也为None，尝试重新从stock_basic_info获取PB")
+                    try:
+                        basic_info_pb = db.stock_basic_info.find_one({"code": code6, "source": "tushare"})
+                        if basic_info_pb:
+                            pb_from_basic = basic_info_pb.get("pb") or basic_info_pb.get("pb_mrq")
+                            if pb_from_basic:
+                                pb = float(pb_from_basic)
+                                logger.info(f"   ✓ 从stock_basic_info重新获取PB: {pb}倍")
+                    except Exception as e:
+                        logger.warning(f"   ⚠️ 重新获取PB失败: {e}")
         else:
             logger.warning(f"   ⚠️ 未找到财务数据，无法计算PB")
             # 使用 Tushare 的 PB 作为降级
             if pb_tushare:
                 pb = pb_tushare
                 logger.info(f"   ✓ 使用 Tushare PB: {pb}倍")
+            else:
+                # 🔥 如果pb_tushare也是None，尝试从stock_basic_info重新获取
+                logger.warning(f"   ⚠️ pb_tushare也为None，尝试重新从stock_basic_info获取PB")
+                try:
+                    basic_info_pb = db.stock_basic_info.find_one({"code": code6, "source": "tushare"})
+                    if basic_info_pb:
+                        pb_from_basic = basic_info_pb.get("pb") or basic_info_pb.get("pb_mrq")
+                        if pb_from_basic:
+                            pb = float(pb_from_basic)
+                            logger.info(f"   ✓ 从stock_basic_info重新获取PB: {pb}倍")
+                except Exception as e:
+                    logger.warning(f"   ⚠️ 重新获取PB失败: {e}")
 
         # 9. 构建返回结果
         result = {
